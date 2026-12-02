@@ -8,7 +8,9 @@ import { Value } from "typebox/value";
 
 const PROVIDER = "splash";
 
-const MODEL = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL";
+const MODEL = "harness-hub/Inkling-2-Mini-pi-adapted-GGUF:Q8_0";
+
+const DRAFT_MODEL = "incoai/Inkling-2-Mini-DFlash2";
 
 const PORT = 8888;
 
@@ -20,6 +22,9 @@ const SERVE_ARGS = [
 	"serve",
 	"--model",
 	MODEL,
+	"--draft-model",
+	DRAFT_MODEL,
+	"--language-only",
 	"--port",
 	String(PORT),
 	"--max-context",
@@ -110,7 +115,7 @@ function toModel(entry: Entry): ProviderModelConfig {
 const fallback: Entry = {
 	id: MODEL,
 	context_length: 131_072,
-	input_modalities: ["text", "image"],
+	input_modalities: ["text"],
 	reasoning: { efforts: ["minimal", "low", "medium", "high", "xhigh"] },
 };
 

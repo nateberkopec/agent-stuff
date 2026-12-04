@@ -6,6 +6,20 @@ const PROVIDER = "splash";
 
 const BASE = "https://server-2.tail6cc978.ts.net";
 
+const DEFAULT_CONTEXT_LENGTH = 131_072;
+
+const DEFAULT_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
+
+const Reasoning = Type.Object({
+	efforts: Type.Array(Type.String()),
+});
+
+const Metadata = Type.Object({
+	context_length: Type.Optional(Type.Number()),
+	input_modalities: Type.Optional(Type.Array(Type.String())),
+	reasoning: Type.Optional(Reasoning),
+});
+
 const Catalog = Type.Object({
 	data: Type.Array(
 		Type.Object({
@@ -13,50 +27,37 @@ const Catalog = Type.Object({
 			name: Type.Optional(Type.String()),
 			context_length: Type.Optional(Type.Number()),
 			input_modalities: Type.Optional(Type.Array(Type.String())),
-			reasoning: Type.Optional(Type.Object({ efforts: Type.Array(Type.String()) })),
+			architecture: Type.Optional(
+				Type.Object({
+					input_modalities: Type.Optional(Type.Array(Type.String())),
+				}),
+			),
+			reasoning: Type.Optional(Reasoning),
+			meta: Type.Optional(
+				Type.Object({
+					llamaswap: Type.Optional(Metadata),
+				}),
+			),
 		}),
 	),
 });
 
 type Entry = Static<typeof Catalog>["data"][number];
 
-interface ModelSpec {
-	id: string;
-	name: string;
-	contextLength: number;
-	inputModalities: string[];
-	efforts: string[];
-}
-
-const KNOWN_MODELS: readonly ModelSpec[] = [
-	{
-		id: "harness-hub/Inkling-2-Mini-pi-adapted-GGUF:Q8_0",
-		name: "Inkling 2 Mini (Pi-adapted)",
-		contextLength: 131_072,
-		inputModalities: ["text"],
-		efforts: ["minimal", "low", "medium", "high", "xhigh"],
-	},
-	{
-		id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
-		name: "Qwen4 35B-A3B",
-		contextLength: 131_072,
-		inputModalities: ["text", "image"],
-		efforts: ["minimal", "low", "medium", "high", "xhigh"],
-	},
-];
-
-const KNOWN_BY_ID = new Map(KNOWN_MODELS.map((model) => [model.id, model]));
-
 function toModel(entry: Entry): ProviderModelConfig {
-	const known = KNOWN_BY_ID.get(entry.id);
-	const efforts = entry.reasoning?.efforts ?? known?.efforts ?? ["minimal", "low", "medium", "high", "xhigh"];
-	const inputModalities = entry.input_modalities ?? known?.inputModalities ?? ["text", "image"];
-	const contextLength = entry.context_length ?? known?.contextLength ?? 131_072;
+	const meta = entry.meta?.llamaswap;
+	const efforts = entry.reasoning?.efforts ?? meta?.reasoning?.efforts ?? DEFAULT_EFFORTS;
+
+	const inputModalities = entry.input_modalities ??
+		entry.architecture?.input_modalities ??
+		meta?.input_modalities ?? ["text"];
+
+	const contextLength = entry.context_length ?? meta?.context_length ?? DEFAULT_CONTEXT_LENGTH;
 	const level = (name: string) => (efforts.includes(name) ? name : null);
 
 	return {
 		id: entry.id,
-		name: entry.name ?? known?.name ?? entry.id,
+		name: entry.name ?? entry.id,
 		reasoning: true,
 		thinkingLevelMap: {
 			off: "none",
@@ -83,31 +84,33 @@ function toModel(entry: Entry): ProviderModelConfig {
 	};
 }
 
-const fallbackModels: readonly ProviderModelConfig[] = KNOWN_MODELS.map((model) => toModel({ id: model.id }));
+async function fetchModels(signal?: AbortSignal): Promise<ProviderModelConfig[]> {
+	try {
+		const res = await fetch(`${BASE}/v1/models`, {
+			signal: signal ?? AbortSignal.timeout(3000),
+		});
 
-export default function splash(pi: ExtensionAPI) {
+		if (!res.ok) return [];
+
+		const catalog = await res.json();
+
+		if (!Value.Check(Catalog, catalog)) return [];
+
+		return catalog.data.map(toModel);
+	} catch {
+		return [];
+	}
+}
+
+export default async function splash(pi: ExtensionAPI) {
+	const models = await fetchModels();
+
 	pi.registerProvider(PROVIDER, {
 		name: "Splash",
 		baseUrl: `${BASE}/v1`,
 		apiKey: "local",
 		api: "openai-completions",
-		models: [...fallbackModels],
-		async refreshModels({ signal }) {
-			try {
-				const res = await fetch(`${BASE}/v1/models`, {
-					signal: signal ?? AbortSignal.timeout(3000),
-				});
-
-				if (!res.ok) return [...fallbackModels];
-
-				const catalog = await res.json();
-
-				if (!Value.Check(Catalog, catalog) || catalog.data.length === 0) return [...fallbackModels];
-
-				return catalog.data.map(toModel);
-			} catch {
-				return [...fallbackModels];
-			}
-		},
+		models,
+		refreshModels: ({ signal }) => fetchModels(signal),
 	});
 }

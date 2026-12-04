@@ -9,12 +9,12 @@ const allowlist: Profile = {
 	providers: ["openai", "claude-code", "google-vertex", "baseten", "splash"],
 };
 
-const loopbackOnly = new Set(["splash"]);
+const splashHosts = new Set(["127.0.0.1", "localhost", "[::1]", "server-2.tail6cc978.ts.net"]);
 
 export function endpointAllowed(provider: string, baseUrl: string): boolean {
-	if (!loopbackOnly.has(provider)) return true;
+	if (provider !== "splash") return true;
 
-	return ["127.0.0.1", "localhost", "[::1]"].includes(new URL(baseUrl).hostname);
+	return splashHosts.has(new URL(baseUrl).hostname);
 }
 
 const profiles = new Map<string, Profile>([

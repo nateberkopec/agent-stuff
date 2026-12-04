@@ -1,91 +1,62 @@
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 
 const PROVIDER = "splash";
 
-const MODEL = "harness-hub/Inkling-2-Mini-pi-adapted-GGUF:Q8_0";
-
-const DRAFT_MODEL = "incoai/Inkling-2-Mini-DFlash2";
-
-const PORT = 8888;
-
-const BASE = `http://127.0.0.1:${PORT}`;
-
-const STATE_DIR = join(homedir(), ".splash/pi");
-
-const SERVE_ARGS = [
-	"serve",
-	"--model",
-	MODEL,
-	"--draft-model",
-	DRAFT_MODEL,
-	"--language-only",
-	"--port",
-	String(PORT),
-	"--max-context",
-	"128K",
-	"--persistent-cache",
-	"--no-webui",
-];
+const BASE = "https://server-2.tail6cc978.ts.net";
 
 const Catalog = Type.Object({
 	data: Type.Array(
 		Type.Object({
 			id: Type.String(),
-			context_length: Type.Number(),
-			input_modalities: Type.Array(Type.String()),
-			reasoning: Type.Object({ efforts: Type.Array(Type.String()) }),
+			name: Type.Optional(Type.String()),
+			context_length: Type.Optional(Type.Number()),
+			input_modalities: Type.Optional(Type.Array(Type.String())),
+			reasoning: Type.Optional(Type.Object({ efforts: Type.Array(Type.String()) })),
 		}),
 	),
 });
 
 type Entry = Static<typeof Catalog>["data"][number];
 
-async function ready(): Promise<boolean> {
-	try {
-		return (await fetch(`${BASE}/ready`, { signal: AbortSignal.timeout(1500) })).ok;
-	} catch {
-		return false;
-	}
+interface ModelSpec {
+	id: string;
+	name: string;
+	contextLength: number;
+	inputModalities: string[];
+	efforts: string[];
 }
 
-function spawnServer(): void {
-	mkdirSync(STATE_DIR, { recursive: true });
-	const log = openSync(join(STATE_DIR, "serve.log"), "a");
+const KNOWN_MODELS: readonly ModelSpec[] = [
+	{
+		id: "harness-hub/Inkling-2-Mini-pi-adapted-GGUF:Q8_0",
+		name: "Inkling 2 Mini (Pi-adapted)",
+		contextLength: 131_072,
+		inputModalities: ["text"],
+		efforts: ["minimal", "low", "medium", "high", "xhigh"],
+	},
+	{
+		id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+		name: "Qwen4 35B-A3B",
+		contextLength: 131_072,
+		inputModalities: ["text", "image"],
+		efforts: ["minimal", "low", "medium", "high", "xhigh"],
+	},
+];
 
-	spawn("lockf", ["-kst", "0", join(STATE_DIR, "serve.lock"), "mise", "exec", "--", "splash", ...SERVE_ARGS], {
-		cwd: homedir(),
-		detached: true,
-		stdio: ["ignore", log, log],
-	}).unref();
-	closeSync(log);
-}
-
-async function ensureServer(signal?: AbortSignal): Promise<void> {
-	const deadline = Date.now() + 600_000;
-
-	for (let attempt = 0; !(await ready()); attempt++) {
-		signal?.throwIfAborted();
-
-		if (Date.now() > deadline) throw new Error(`Splash did not start; see ${join(STATE_DIR, "serve.log")}`);
-
-		if (attempt % 20 === 0) spawnServer();
-
-		await new Promise((resolve) => setTimeout(resolve, 500));
-	}
-}
+const KNOWN_BY_ID = new Map(KNOWN_MODELS.map((model) => [model.id, model]));
 
 function toModel(entry: Entry): ProviderModelConfig {
-	const level = (name: string) => (entry.reasoning.efforts.includes(name) ? name : null);
+	const known = KNOWN_BY_ID.get(entry.id);
+	const efforts = entry.reasoning?.efforts ?? known?.efforts ?? ["minimal", "low", "medium", "high", "xhigh"];
+	const inputModalities = entry.input_modalities ?? known?.inputModalities ?? ["text", "image"];
+	const contextLength = entry.context_length ?? known?.contextLength ?? 131_072;
+	const level = (name: string) => (efforts.includes(name) ? name : null);
 
 	return {
 		id: entry.id,
-		name: entry.id,
+		name: entry.name ?? known?.name ?? entry.id,
 		reasoning: true,
 		thinkingLevelMap: {
 			off: "none",
@@ -95,10 +66,10 @@ function toModel(entry: Entry): ProviderModelConfig {
 			high: level("high"),
 			xhigh: level("xhigh"),
 		},
-		input: entry.input_modalities.includes("image") ? ["text", "image"] : ["text"],
+		input: inputModalities.includes("image") ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: entry.context_length,
-		maxTokens: Math.min(32_000, Math.floor(entry.context_length / 4)),
+		contextWindow: contextLength,
+		maxTokens: Math.min(32_000, Math.floor(contextLength / 4)),
 		compat: {
 			supportsStore: false,
 			supportsDeveloperRole: false,
@@ -112,41 +83,31 @@ function toModel(entry: Entry): ProviderModelConfig {
 	};
 }
 
-const fallback: Entry = {
-	id: MODEL,
-	context_length: 131_072,
-	input_modalities: ["text"],
-	reasoning: { efforts: ["minimal", "low", "medium", "high", "xhigh"] },
-};
+const fallbackModels: readonly ProviderModelConfig[] = KNOWN_MODELS.map((model) => toModel({ id: model.id }));
 
 export default function splash(pi: ExtensionAPI) {
-	if (process.platform !== "darwin" || process.arch !== "arm64") return;
-
 	pi.registerProvider(PROVIDER, {
 		name: "Splash",
 		baseUrl: `${BASE}/v1`,
 		apiKey: "local",
 		api: "openai-completions",
+		models: [...fallbackModels],
 		async refreshModels({ signal }) {
-			if (!(await ready())) return [toModel(fallback)];
+			try {
+				const res = await fetch(`${BASE}/v1/models`, {
+					signal: signal ?? AbortSignal.timeout(3000),
+				});
 
-			const catalog = await (await fetch(`${BASE}/v1/models`, { signal })).json();
+				if (!res.ok) return [...fallbackModels];
 
-			if (!Value.Check(Catalog, catalog)) throw new Error("Splash returned an unexpected model list");
+				const catalog = await res.json();
 
-			return catalog.data.map(toModel);
+				if (!Value.Check(Catalog, catalog) || catalog.data.length === 0) return [...fallbackModels];
+
+				return catalog.data.map(toModel);
+			} catch {
+				return [...fallbackModels];
+			}
 		},
-	});
-
-	pi.on("before_provider_request", async (_event, ctx) => {
-		if (ctx.model?.provider !== PROVIDER || (await ready())) return;
-
-		ctx.ui.setStatus(PROVIDER, "starting Splash…");
-
-		try {
-			await ensureServer();
-		} finally {
-			ctx.ui.setStatus(PROVIDER, undefined);
-		}
 	});
 }
